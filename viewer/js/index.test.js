@@ -12,10 +12,19 @@ beforeEach(() => {
     for (const name of [
         "onresize", "onRenderPage", "isTextSelected", "getDocumentOutline",
         "abortDocumentOutline", "toggleTextLayerVisibility", "loadDocument",
+        "setSearchHighlights", "extractText",
     ]) {
         vi.stubGlobal(name, undefined);
     }
+    class FakeHighlight {
+        priority = 0;
+        clear() {}
+        add() {}
+    }
+    vi.stubGlobal("Highlight", FakeHighlight);
+    vi.stubGlobal("CSS", { highlights: { set() {} } });
 });
+
 
 afterEach(() => {
     vi.unstubAllGlobals();
