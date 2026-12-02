@@ -8,6 +8,14 @@ import {
 import { getSimplifiedOutline } from "./outline.js";
 import { createPageLoading } from "./loading.js";
 import { pageTextItems } from "./search.js";
+import {
+    MAX_LIVE_PAGES,
+    PAGE_GAP_PX,
+    RENDER_MARGIN_PX,
+    buildPageSlots,
+    pagesToKeepLive,
+    pickCurrentPage,
+} from "./continuous.js";
 
 GlobalWorkerOptions.workerSrc = "/viewer/js/worker.js";
 
@@ -18,6 +26,7 @@ let renderPending = false;
 let renderPendingZoom = 0;
 const canvas = document.getElementById("content");
 const container = document.getElementById("container");
+const pagesEl = document.getElementById("pages");
 let orientationDegrees = 0;
 let zoomRatio = 1;
 let textLayerDiv = document.getElementById("text");
@@ -122,6 +131,14 @@ function applyHighlights() {
     }
 }
 
+let continuousMode = false;
+let pageSlots = [];
+/** @type {Map<number, {zoomRatio: number, orientationDegrees: number, task: {cancel: () => void} | null, generation: number, textDivs?: Element[]}>} */
+const livePages = new Map();
+let continuousLayoutGeneration = 0;
+let continuousSyncScheduled = false;
+let ignoreScrollPageUpdates = false;
+
 function maybeRenderNextPage() {
     if (renderPending) {
         pageRendering = false;
@@ -142,6 +159,9 @@ function handleRenderingError(error) {
 }
 
 function doPrerender(pageNumber, prerenderTrigger) {
+    if (continuousMode) {
+        return;
+    }
     if (useRender) {
         if (pageNumber + 1 <= pdfDoc.numPages) {
             renderPage(pageNumber + 1, false, true, pageNumber);
@@ -193,11 +213,387 @@ function getDefaultZoomRatio(page, degrees) {
     const totalRotation = (degrees + page.rotate) % 360;
     const viewport = page.getViewport({scale: 1, rotation: totalRotation});
     const widthZoomRatio = document.body.clientWidth / viewport.width;
+    if (continuousMode) {
+        // Continuous mode reads more naturally at fit-width; fit-page leaves large empty bands.
+        return Math.max(Math.min(widthZoomRatio, channel.getMaxZoomRatio()), channel.getMinZoomRatio());
+    }
     const heightZoomRatio = document.body.clientHeight / viewport.height;
     return Math.max(Math.min(widthZoomRatio, heightZoomRatio, channel.getMaxZoomRatio()), channel.getMinZoomRatio());
 }
 
+function applyContinuousInsets() {
+    if (pagesEl == null) {
+        return;
+    }
+    const ratio = globalThis.devicePixelRatio;
+    pagesEl.style.paddingLeft = (channel.getInsetLeft() / ratio) + "px";
+    pagesEl.style.paddingTop = (channel.getInsetTop() / ratio) + "px";
+    pagesEl.style.paddingRight = (channel.getInsetRight() / ratio) + "px";
+    pagesEl.style.paddingBottom = (channel.getInsetBottom() / ratio) + "px";
+}
+
+function clearContinuousLivePages() {
+    for (const [pageNumber, live] of livePages) {
+        if (live.task !== null) {
+            live.task.cancel();
+        }
+        const slot = pageSlots[pageNumber - 1];
+        if (slot) {
+            slot.replaceChildren();
+            slot.classList.remove("is-loading");
+        }
+    }
+    livePages.clear();
+}
+
+function teardownContinuousMode() {
+    continuousLayoutGeneration++;
+    clearContinuousLivePages();
+    pageSlots = [];
+    if (pagesEl != null) {
+        pagesEl.replaceChildren();
+        pagesEl.hidden = true;
+    }
+    document.body.classList.remove("continuous-scroll");
+}
+
+function createPageSlot(pageNumber) {
+    const slot = document.createElement("div");
+    slot.className = "page-slot";
+    slot.dataset.page = String(pageNumber);
+    slot.style.width = "100px";
+    slot.style.height = "140px";
+    return slot;
+}
+
+function slotMetrics() {
+    return pageSlots.map((slot, index) => {
+        const rect = slot.getBoundingClientRect();
+        return {
+            pageNumber: index + 1,
+            top: rect.top + globalThis.scrollY,
+            bottom: rect.bottom + globalThis.scrollY
+        };
+    });
+}
+
+function updateCurrentPageFromScroll() {
+    if (!continuousMode || ignoreScrollPageUpdates || pageSlots.length === 0) {
+        return;
+    }
+    const viewportCenter = globalThis.scrollY + globalThis.innerHeight / 2;
+    const pageNumber = pickCurrentPage(slotMetrics(), viewportCenter);
+    if (pageNumber === null) {
+        return;
+    }
+    if (pageNumber !== channel.getPage()) {
+        channel.setPage(pageNumber);
+    }
+    const live = livePages.get(pageNumber);
+    if (live?.textDivs) {
+        displayedPage = pageNumber;
+        displayedDivs = live.textDivs;
+        applyHighlights();
+    }
+}
+
+function scheduleContinuousSync(zoom) {
+    if (continuousSyncScheduled) {
+        return;
+    }
+    continuousSyncScheduled = true;
+    requestAnimationFrame(() => {
+        continuousSyncScheduled = false;
+        syncContinuousPages(zoom);
+        updateCurrentPageFromScroll();
+    });
+}
+
+async function layoutContinuousSlots(scrollToPage) {
+    if (!continuousMode || pdfDoc === null) {
+        return;
+    }
+    const generation = ++continuousLayoutGeneration;
+    const degrees = channel.getDocumentOrientationDegrees();
+    orientationDegrees = degrees;
+    let zoom = channel.getZoomRatio();
+
+    // Establish a default zoom from page 1 before measuring the rest.
+    const firstPage = await pdfDoc.getPage(1);
+    if (generation !== continuousLayoutGeneration) {
+        return;
+    }
+    if (zoom === 0) {
+        zoom = getDefaultZoomRatio(firstPage, degrees);
+        channel.setZoomRatio(zoom);
+    }
+    zoomRatio = zoom;
+    newZoomRatio = zoom;
+
+    applyContinuousInsets();
+    pagesEl.style.setProperty("--scale-factor", zoom.toString());
+
+    for (let pageNumber = 1; pageNumber <= pdfDoc.numPages; pageNumber++) {
+        if (generation !== continuousLayoutGeneration) {
+            return;
+        }
+        const page = pageNumber === 1 ? firstPage : await pdfDoc.getPage(pageNumber);
+        if (generation !== continuousLayoutGeneration) {
+            return;
+        }
+        const totalRotation = (degrees + page.rotate) % 360;
+        const viewport = page.getViewport({scale: zoom, rotation: totalRotation});
+        const slot = pageSlots[pageNumber - 1];
+        slot.style.width = viewport.width + "px";
+        slot.style.height = viewport.height + "px";
+        if (pageNumber !== 1) {
+            page.cleanup();
+        }
+    }
+
+    // Drop live renders that no longer match zoom/orientation; visible pages are refilled below.
+    for (const [pageNumber, live] of [...livePages.entries()]) {
+        if (live.zoomRatio !== zoom || live.orientationDegrees !== degrees) {
+            if (live.task !== null) {
+                live.task.cancel();
+            }
+            livePages.delete(pageNumber);
+            const slot = pageSlots[pageNumber - 1];
+            slot.replaceChildren();
+            slot.classList.remove("is-loading");
+        }
+    }
+
+    if (scrollToPage) {
+        ignoreScrollPageUpdates = true;
+        const target = pageSlots[channel.getPage() - 1];
+        if (target) {
+            const ratio = globalThis.devicePixelRatio;
+            const topInset = channel.getInsetTop() / ratio;
+            scrollTo({ top: Math.max(target.offsetTop - topInset - PAGE_GAP_PX, 0), behavior: "instant" });
+        }
+        ignoreScrollPageUpdates = false;
+    }
+
+    scheduleContinuousSync(0);
+}
+
+function releaseFarthestLivePages(keep) {
+    const keepSet = new Set(keep);
+    const victims = [...livePages.keys()].filter((pageNumber) => !keepSet.has(pageNumber));
+    for (const pageNumber of victims) {
+        const live = livePages.get(pageNumber);
+        if (live?.task) {
+            live.task.cancel();
+        }
+        livePages.delete(pageNumber);
+        const slot = pageSlots[pageNumber - 1];
+        if (slot) {
+            slot.replaceChildren();
+            slot.classList.remove("is-loading");
+        }
+    }
+}
+
+function syncContinuousPages(zoom) {
+    if (!continuousMode || pdfDoc === null || pageSlots.length === 0) {
+        return;
+    }
+
+    if (zoom === 1 || zoom === 2) {
+        const ratio = globalThis.devicePixelRatio;
+        const focusX = zoom === 2
+            ? channel.getZoomFocusX() / ratio
+            : globalThis.innerWidth / 2;
+        const focusY = zoom === 2
+            ? channel.getZoomFocusY() / ratio
+            : globalThis.innerHeight / 2;
+        const scaleFactor = channel.getZoomRatio() / zoomRatio;
+        scrollBy(
+            (focusX + globalThis.scrollX) * (scaleFactor - 1),
+            (focusY + globalThis.scrollY) * (scaleFactor - 1)
+        );
+        zoomRatio = channel.getZoomRatio();
+        if (zoom === 2) {
+            return;
+        }
+        layoutContinuousSlots(false);
+        return;
+    }
+
+    const keep = pagesToKeepLive(
+        slotMetrics(),
+        globalThis.scrollY,
+        globalThis.innerHeight,
+        RENDER_MARGIN_PX,
+        MAX_LIVE_PAGES
+    );
+    releaseFarthestLivePages(keep);
+    for (const pageNumber of keep) {
+        ensureContinuousPageRendered(pageNumber);
+    }
+}
+
+function ensureContinuousPageRendered(pageNumber) {
+    const zoom = channel.getZoomRatio();
+    const degrees = channel.getDocumentOrientationDegrees();
+    const existing = livePages.get(pageNumber);
+    if (existing && existing.zoomRatio === zoom && existing.orientationDegrees === degrees) {
+        return;
+    }
+    if (existing?.task) {
+        existing.task.cancel();
+    }
+
+    const slot = pageSlots[pageNumber - 1];
+    const generation = (existing?.generation || 0) + 1;
+    livePages.set(pageNumber, {
+        zoomRatio: zoom,
+        orientationDegrees: degrees,
+        task: null,
+        generation
+    });
+    slot.classList.add("is-loading");
+    slot.replaceChildren();
+
+    pdfDoc.getPage(pageNumber).then(function(page) {
+        const live = livePages.get(pageNumber);
+        if (!live || live.generation !== generation) {
+            return;
+        }
+
+        const totalRotation = (degrees + page.rotate) % 360;
+        const viewport = page.getViewport({scale: zoom, rotation: totalRotation});
+        const ratio = globalThis.devicePixelRatio;
+        const resolutionY = viewport.height * ratio;
+        const resolutionX = viewport.width * ratio;
+        const renderPixels = resolutionY * resolutionX;
+
+        let renderViewport = viewport;
+        const maxRenderPixels = channel.getMaxRenderPixels();
+        if (renderPixels > maxRenderPixels) {
+            const adjustedScale = Math.sqrt(maxRenderPixels / renderPixels);
+            renderViewport = page.getViewport({
+                scale: zoom * adjustedScale,
+                rotation: totalRotation
+            });
+        }
+
+        const pageCanvas = document.createElement("canvas");
+        pageCanvas.height = renderViewport.height * ratio;
+        pageCanvas.width = renderViewport.width * ratio;
+        pageCanvas.style.height = viewport.height + "px";
+        pageCanvas.style.width = viewport.width + "px";
+        const context = pageCanvas.getContext("2d", { alpha: false });
+        context.scale(ratio, ratio);
+
+        const renderTask = page.render({
+            canvasContext: context,
+            viewport: renderViewport
+        });
+        live.task = renderTask;
+
+        renderTask.promise.then(function() {
+            const still = livePages.get(pageNumber);
+            if (!still || still.generation !== generation) {
+                return;
+            }
+            still.task = null;
+
+            const textLayerDivLocal = document.createElement("div");
+            textLayerDivLocal.className = "textLayer";
+            textLayerDivLocal.style.width = viewport.width + "px";
+            textLayerDivLocal.style.height = viewport.height + "px";
+            const textLayer = new TextLayer({
+                textContentSource: page.streamTextContent(),
+                container: textLayerDivLocal,
+                viewport
+            });
+            const textTask = {
+                promise: textLayer.render(),
+                cancel: () => textLayer.cancel()
+            };
+            still.task = textTask;
+            return textTask.promise.then(function() {
+                const current = livePages.get(pageNumber);
+                if (!current || current.generation !== generation) {
+                    return;
+                }
+                current.task = null;
+                current.textDivs = textLayer.textDivs;
+                slot.replaceChildren(pageCanvas, textLayerDivLocal);
+                slot.classList.remove("is-loading");
+                slot.style.setProperty("--scale-factor", zoom.toString());
+                if (pageNumber === channel.getPage() ||
+                        (searchState !== null && searchState.page === pageNumber)) {
+                    displayedPage = pageNumber;
+                    displayedDivs = textLayer.textDivs;
+                    applyHighlights();
+                }
+            });
+        }).catch(function(error) {
+            const current = livePages.get(pageNumber);
+            if (current && current.generation === generation) {
+                current.task = null;
+                slot.classList.remove("is-loading");
+            }
+            if (error?.name !== "RenderingCancelledException") {
+                console.log("continuous render error: " + error);
+            }
+        });
+    }).catch(function(error) {
+        console.log("continuous getPage error: " + error);
+        const current = livePages.get(pageNumber);
+        if (current && current.generation === generation) {
+            slot.classList.remove("is-loading");
+        }
+    });
+}
+
+async function enterContinuousMode(scrollToPage) {
+    continuousMode = true;
+    document.body.classList.add("continuous-scroll");
+    pagesEl.hidden = false;
+    applyContinuousInsets();
+    pageSlots = buildPageSlots(pdfDoc.numPages, createPageSlot);
+    pagesEl.replaceChildren(...pageSlots);
+    await layoutContinuousSlots(scrollToPage);
+}
+
 function renderPage(pageNumber, zoom, prerender, prerenderTrigger = 0) {
+    if (continuousMode) {
+        if (zoom === 1 || zoom === 2) {
+            userZoomed = true;
+        }
+        if (!prerender) {
+            const degrees = channel.getDocumentOrientationDegrees();
+            const nextZoom = channel.getZoomRatio();
+            const layoutChanged = degrees !== orientationDegrees ||
+                (nextZoom !== 0 && nextZoom !== zoomRatio);
+            if (zoom === 1 || zoom === 2) {
+                scheduleContinuousSync(zoom);
+            } else if (layoutChanged || nextZoom === 0) {
+                // Zoom 0 means "use default"; rotation also needs placeholder heights rebuilt.
+                layoutContinuousSlots(true);
+            } else {
+                const target = pageSlots[pageNumber - 1];
+                if (target) {
+                    ignoreScrollPageUpdates = true;
+                    const ratio = globalThis.devicePixelRatio;
+                    const topInset = channel.getInsetTop() / ratio;
+                    scrollTo({
+                        top: Math.max(target.offsetTop - topInset - PAGE_GAP_PX, 0),
+                        behavior: "instant"
+                    });
+                    ignoreScrollPageUpdates = false;
+                }
+                scheduleContinuousSync(0);
+            }
+        }
+        pageRendering = false;
+        return;
+    }
+
     pageRendering = true;
     useRender = !prerender;
 
@@ -392,6 +788,11 @@ globalThis.onRenderPage = function (zoom) {
         userZoomed = true;
     }
 
+    if (continuousMode) {
+        renderPage(channel.getPage(), zoom, false);
+        return;
+    }
+
     if (pageRendering) {
         if (newPageNumber === channel.getPage() && newZoomRatio === channel.getZoomRatio() &&
                 orientationDegrees === channel.getDocumentOrientationDegrees()) {
@@ -407,6 +808,37 @@ globalThis.onRenderPage = function (zoom) {
         }
     } else {
         renderPage(channel.getPage(), zoom, false);
+    }
+};
+
+globalThis.setContinuousScroll = function (enabled) {
+    const next = !!enabled;
+    if (next === continuousMode) {
+        if (continuousMode) {
+            scheduleContinuousSync(0);
+        }
+        return;
+    }
+    if (pdfDoc === null) {
+        continuousMode = next;
+        document.body.classList.toggle("continuous-scroll", next);
+        pagesEl.hidden = !next;
+        return;
+    }
+    if (next) {
+        // Reset zoom so continuous mode can pick a fit-width default.
+        if (!userZoomed) {
+            channel.setZoomRatio(0);
+        }
+        enterContinuousMode(true);
+    } else {
+        teardownContinuousMode();
+        continuousMode = false;
+        // Restore fit-page default when leaving continuous mode without a user zoom.
+        if (!userZoomed) {
+            channel.setZoomRatio(0);
+        }
+        renderPage(channel.getPage(), false, false);
     }
 };
 
@@ -494,6 +926,8 @@ globalThis.extractText = async function (startPage, generation) {
 globalThis.loadDocument = function () {
     extractEpoch++;
     userZoomed = false;
+    teardownContinuousMode();
+    continuousMode = false;
     const pdfPassword = channel.getPassword();
     const loadingTask = getDocument({
         url: "https://localhost/placeholder.pdf",
@@ -545,14 +979,45 @@ globalThis.loadDocument = function () {
         }).catch(function(error) {
             console.log("getOutline error: " + error);
         });
-        renderPage(channel.getPage(), false, false);
+        if (channel.isContinuousScroll && channel.isContinuousScroll()) {
+            if (!userZoomed) {
+                channel.setZoomRatio(0);
+            }
+            enterContinuousMode(true);
+        } else {
+            renderPage(channel.getPage(), false, false);
+        }
     }, function (reason) {
         console.error(reason.name + ": " + reason.message);
         channel.onLoadError();
     });
 };
 
+globalThis.addEventListener("scroll", () => {
+    if (!continuousMode) {
+        return;
+    }
+    scheduleContinuousSync(0);
+}, { passive: true });
+
 globalThis.onresize = () => {
+    if (continuousMode) {
+        applyContinuousInsets();
+        if (pdfDoc !== null && !userZoomed) {
+            pdfDoc.getPage(1).then(function(page) {
+                const degrees = channel.getDocumentOrientationDegrees();
+                const newDefaultZoom = getDefaultZoomRatio(page, degrees);
+                channel.setZoomRatio(newDefaultZoom);
+                layoutContinuousSlots(false);
+            }).catch(function(err) {
+                console.log("onresize continuous error: " + err);
+            });
+        } else {
+            layoutContinuousSlots(false);
+        }
+        return;
+    }
+
     // clientWidth and clientHeight include the canvas padding.
     const canvasStyle = globalThis.getComputedStyle(canvas);
     setLayerTransform(parseFloat(canvasStyle.width), parseFloat(canvasStyle.height), textLayerDiv);

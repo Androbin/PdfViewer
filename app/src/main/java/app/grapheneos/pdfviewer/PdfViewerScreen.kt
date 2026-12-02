@@ -262,6 +262,7 @@ fun PdfViewerScreen(
     val showPasswordDialog by viewModel.showPasswordDialog.collectAsStateWithLifecycle()
     val pageIndicator by viewModel.pageIndicator.collectAsStateWithLifecycle()
     var showPageIndicator by remember { mutableStateOf(false) }
+    val continuousScroll by viewModel.continuousScroll.collectAsStateWithLifecycle()
 
     val isToolbarVisible by viewModel.toolbarVisible.collectAsStateWithLifecycle()
     val searchActive by viewModel.searchActive.collectAsStateWithLifecycle()
@@ -394,6 +395,11 @@ fun PdfViewerScreen(
         }
     }
 
+    LaunchedEffect(continuousScroll, documentLoaded, webView) {
+        if (!documentLoaded) return@LaunchedEffect
+        webView?.evaluateJavascript("setContinuousScroll($continuousScroll)", null)
+    }
+
     val viewConfiguration = remember { ViewConfiguration.get(context) }
     val swipeThreshold = remember { viewConfiguration.scaledTouchSlop * 6 }
     val swipeVelocityThreshold = remember { viewConfiguration.scaledMinimumFlingVelocity }
@@ -422,6 +428,12 @@ fun PdfViewerScreen(
 
                 val deltaX = e2.x - e1.x
                 val deltaY = e2.y - e1.y
+
+                // Continuous mode already scrolls vertically through pages; horizontal flings
+                // would fight that and skip past content the user was mid-reading.
+                if (viewModel.continuousScroll.value) {
+                    return false
+                }
 
                 if (abs(deltaX) > abs(deltaY) &&
                     abs(deltaX) > swipeThreshold &&
@@ -616,6 +628,10 @@ fun PdfViewerScreen(
                 },
                 onCustomZoom = { showCustomZoom = true },
                 onOutline = { showOutline = true },
+                continuousScroll = continuousScroll,
+                onToggleContinuousScroll = {
+                    viewModel.setContinuousScroll(!viewModel.continuousScroll.value)
+                },
                 onShare = { shareDocument(context, viewModel) },
                 onSaveAs = {
                     val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -910,6 +926,8 @@ private fun PdfTopAppBar(
     onCustomZoom: () -> Unit,
     onOutline: () -> Unit,
     onSearch: () -> Unit,
+    continuousScroll: Boolean,
+    onToggleContinuousScroll: () -> Unit,
     onShare: () -> Unit,
     onSaveAs: () -> Unit,
     onDocumentProperties: () -> Unit,
@@ -1036,6 +1054,30 @@ private fun PdfTopAppBar(
                                     contentDescription = null
                                 )
                             }
+                        )
+                    }
+                    if (hasPages) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    stringResource(
+                                        if (continuousScroll) {
+                                            R.string.action_single_page
+                                        } else {
+                                            R.string.action_continuous_scroll
+                                        }
+                                    )
+                                )
+                            },
+                            onClick = { onMenuToggle(false); onToggleContinuousScroll() },
+                            enabled = enabled,
+                            leadingIcon = {
+                                Icon(
+                                    painterResource(R.drawable.ic_view_agenda_24dp),
+                                    contentDescription = null
+                                )
+                            },
+                            modifier = Modifier.testTag(TestTags.CONTINUOUS_SCROLL)
                         )
                     }
                     if (hasUri) {

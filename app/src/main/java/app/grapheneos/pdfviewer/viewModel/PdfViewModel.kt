@@ -49,6 +49,7 @@ class PdfViewModel(
         private const val STATE_SEARCH_ACTIVE = "searchActive"
         private const val STATE_SEARCH_QUERY = "searchQuery"
         private const val SEARCH_DEBOUNCE_MS = 200L
+        private const val STATE_CONTINUOUS_SCROLL = "continuousScroll"
     }
 
     val uri: StateFlow<Uri?> = savedStateHandle.getStateFlow(STATE_URI, null)
@@ -89,6 +90,12 @@ class PdfViewModel(
     private val _toolbarVisible = MutableStateFlow(true)
     val toolbarVisible: StateFlow<Boolean> = _toolbarVisible.asStateFlow()
     fun setToolbarVisible(value: Boolean) { _toolbarVisible.value = value }
+
+    val continuousScroll: StateFlow<Boolean> =
+        savedStateHandle.getStateFlow(STATE_CONTINUOUS_SCROLL, false)
+    fun setContinuousScroll(value: Boolean) {
+        savedStateHandle[STATE_CONTINUOUS_SCROLL] = value
+    }
 
     private val _pageIndicator = MutableStateFlow(0)
     val pageIndicator: StateFlow<Int> = _pageIndicator.asStateFlow()

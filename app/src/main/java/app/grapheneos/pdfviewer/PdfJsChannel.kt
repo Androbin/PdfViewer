@@ -25,6 +25,18 @@ class PdfJsChannel(private val viewModel: PdfViewModel) {
     fun getPage(): Int = viewModel.page.value
 
     @JavascriptInterface
+    fun setPage(page: Int) {
+        val numPages = viewModel.numPages.value
+        if (page in 1..numPages && page != viewModel.page.value) {
+            viewModel.setPage(page)
+            viewModel.showPageIndicator()
+        }
+    }
+
+    @JavascriptInterface
+    fun isContinuousScroll(): Boolean = viewModel.continuousScroll.value
+
+    @JavascriptInterface
     fun getZoomRatio(): Float = viewModel.zoomRatio.value
 
     @JavascriptInterface

@@ -77,3 +77,61 @@ canvas {
         transform: rotate(360deg);
     }
 }
+
+.pages {
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding-left: 0;
+    padding-right: 0;
+}
+
+.pages[hidden] {
+    display: none;
+}
+
+.page-slot {
+    position: relative;
+    background-color: #ffffff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+    flex: 0 0 auto;
+}
+
+.page-slot > canvas,
+.page-slot > .textLayer {
+    position: absolute;
+    left: 0;
+    top: 0;
+}
+
+.page-slot.is-loading::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 2rem;
+    height: 2rem;
+    border: 0.18rem solid rgba(32, 32, 32, 0.2);
+    border-top-color: rgba(32, 32, 32, 0.75);
+    border-radius: 50%;
+    animation: page-slot-spin 0.75s linear infinite;
+    pointer-events: none;
+}
+
+@keyframes page-slot-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+body.continuous-scroll {
+    overflow: auto;
+}
+
+body.continuous-scroll #container {
+    display: none;
+}

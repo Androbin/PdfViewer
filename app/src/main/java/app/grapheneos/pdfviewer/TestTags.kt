@@ -12,4 +12,5 @@ object TestTags {
     const val ZOOM_PERCENTAGE = "zoom_percentage"
     const val SEARCH_FIELD = "search_field"
     const val SEARCH_COUNT = "search_count"
+    const val CONTINUOUS_SCROLL = "continuous_scroll"
 }
