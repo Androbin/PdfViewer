@@ -10,4 +10,5 @@ object TestTags {
     const val JUMP_TO_PAGE_FIELD = "jump_to_page_field"
     const val CUSTOM_ZOOM_FIELD = "custom_zoom_field"
     const val ZOOM_PERCENTAGE = "zoom_percentage"
+    const val CONTINUOUS_SCROLL = "continuous_scroll"
 }
