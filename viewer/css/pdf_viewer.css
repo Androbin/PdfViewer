@@ -61,8 +61,12 @@ canvas {
     --scale-round-x: 1px;
     --scale-round-y: 1px;
 
+    /* Grow with the widest page so zoomed-in strips are fully scrollable. A fixed
+       width:100% + align-items:center clips the left overflow and makes page edges
+       unreachable when panning. */
     box-sizing: border-box;
-    width: 100%;
+    width: max-content;
+    min-width: 100%;
     min-height: 100%;
     display: flex;
     flex-direction: column;
