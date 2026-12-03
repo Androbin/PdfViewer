@@ -845,18 +845,15 @@ globalThis.setContinuousScroll = function (enabled) {
         return;
     }
     if (next) {
-        // Reset zoom so continuous mode can pick a fit-width default.
-        if (!userZoomed) {
-            channel.setZoomRatio(0);
-        }
+        // Keep the current zoom when toggling into continuous. Calling
+        // channel.setZoomRatio(0) is wrong: PdfJsChannel coerces 0 to MIN_ZOOM_RATIO
+        // (0.2), so layout treated that as a real zoom and pages jumped far out
+        // unless the user had already adjusted zoom (which skipped the reset).
         enterContinuousMode(true);
     } else {
         teardownContinuousMode();
         continuousMode = false;
-        // Restore fit-page default when leaving continuous mode without a user zoom.
-        if (!userZoomed) {
-            channel.setZoomRatio(0);
-        }
+        // Same coercion footgun — preserve zoom and let single-page render use it.
         renderPage(channel.getPage(), false, false);
     }
 };
@@ -945,9 +942,9 @@ globalThis.loadDocument = function () {
             console.log("getOutline error: " + error);
         });
         if (channel.isContinuousScroll && channel.isContinuousScroll()) {
-            if (!userZoomed) {
-                channel.setZoomRatio(0);
-            }
+            // Leave unset zoom as 0 in the ViewModel (not via channel.setZoomRatio(0),
+            // which coerces to MIN_ZOOM_RATIO). layoutContinuousSlots then applies
+            // the continuous fit-width default.
             enterContinuousMode(true);
         } else {
             renderPage(channel.getPage(), false, false);
