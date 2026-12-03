@@ -432,13 +432,38 @@ globalThis.toggleTextLayerVisibility = function () {
     isTextLayerVisible = !isTextLayerVisible;
 };
 
+function bindHighlightTextDivs(page, textDivs) {
+    if (!textDivs) {
+        return false;
+    }
+    displayedPage = page;
+    displayedDivs = textDivs;
+    return true;
+}
+
 // page 0 clears. May arrive before, during or after the target page's render: if the page is
 // not displayed yet applyHighlights() clears and returns, and the render that follows repaints
 // and performs the deferred scroll.
 globalThis.setSearchHighlights = function (page, groups, active) {
     searchState = page === 0 ? null : { page: page, groups: groups, active: active };
     pendingScroll = active >= 0;
+    // Continuous scroll (when composed in) keeps per-page text layers in live slots rather than
+    // the single-page displayedDivs pair. Prefer those so highlights paint without waiting for a
+    // single-page render path that never runs in continuous mode.
+    if (page > 0) {
+        bindHighlightTextDivs(page, globalThis.getContinuousTextDivs?.(page));
+    }
     applyHighlights();
+};
+
+// Called by continuous mode after a live page's text layer is ready (or already cached).
+globalThis.onContinuousTextLayerReady = function (page, textDivs) {
+    if (searchState === null || searchState.page !== page) {
+        return;
+    }
+    if (bindHighlightTextDivs(page, textDivs)) {
+        applyHighlights();
+    }
 };
 
 // Streams every page's text to the native side, starting at the page being viewed so the first
