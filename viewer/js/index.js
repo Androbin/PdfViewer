@@ -47,9 +47,12 @@ const livePages = new Map();
 let continuousLayoutGeneration = 0;
 let continuousSyncScheduled = false;
 let ignoreScrollPageUpdates = false;
-// Zoom ratio at the start of a pinch gesture; 0 when not pinching. Used to CSS-scale
-// #pages during the gesture so continuous mode gets the same live feedback as single-page.
+// Pinch gesture bookkeeping. Mid-gesture we resize slot CSS boxes (like single-page
+// canvas style updates) rather than transform:#pages, so scrolling/panning stay in the
+// same coordinate space as the visible pages.
 let continuousPinchBaseZoom = 0;
+/** @type {{ width: number, height: number }[] | null} */
+let continuousPinchBaseSizes = null;
 
 function maybeRenderNextPage() {
     if (renderPending) {
@@ -155,8 +158,9 @@ function clearContinuousLivePages() {
     livePages.clear();
 }
 
-function clearContinuousPinchTransform() {
+function clearContinuousPinchState() {
     continuousPinchBaseZoom = 0;
+    continuousPinchBaseSizes = null;
     if (pagesEl != null) {
         pagesEl.style.transform = "";
         pagesEl.style.transformOrigin = "";
@@ -171,9 +175,51 @@ function continuousFocusCss() {
     };
 }
 
+function applyContinuousPinchVisual(nextZoom) {
+    if (!(continuousPinchBaseZoom > 0) || continuousPinchBaseSizes === null) {
+        return;
+    }
+    const visualScale = nextZoom / continuousPinchBaseZoom;
+    const focus = continuousFocusCss();
+    // Keep the document point under the fingers stable while slot boxes grow/shrink.
+    const frameScale = zoomRatio > 0 ? nextZoom / zoomRatio : 1;
+    if (frameScale !== 1 && Number.isFinite(frameScale)) {
+        scrollBy(
+            (focus.x + globalThis.scrollX) * (frameScale - 1),
+            (focus.y + globalThis.scrollY) * (frameScale - 1)
+        );
+    }
+    for (let i = 0; i < pageSlots.length; i++) {
+        const slot = pageSlots[i];
+        const base = continuousPinchBaseSizes[i];
+        if (!slot || !base) {
+            continue;
+        }
+        const width = base.width * visualScale;
+        const height = base.height * visualScale;
+        slot.style.width = width + "px";
+        slot.style.height = height + "px";
+        slot.style.setProperty("--scale-factor", String(nextZoom));
+        const pageCanvas = slot.querySelector("canvas");
+        if (pageCanvas) {
+            pageCanvas.style.width = width + "px";
+            pageCanvas.style.height = height + "px";
+        }
+        const text = slot.querySelector(".textLayer");
+        if (text) {
+            text.style.width = width + "px";
+            text.style.height = height + "px";
+        }
+    }
+    if (pagesEl != null) {
+        pagesEl.style.setProperty("--scale-factor", String(nextZoom));
+    }
+    zoomRatio = nextZoom;
+}
+
 function teardownContinuousMode() {
     continuousLayoutGeneration++;
-    clearContinuousPinchTransform();
+    clearContinuousPinchState();
     clearContinuousLivePages();
     pageSlots = [];
     if (pagesEl != null) {
@@ -269,6 +315,7 @@ async function layoutContinuousSlots(scrollToPage, anchor) {
         const slot = pageSlots[pageNumber - 1];
         slot.style.width = viewport.width + "px";
         slot.style.height = viewport.height + "px";
+        slot.style.setProperty("--scale-factor", zoom.toString());
         if (pageNumber !== 1) {
             page.cleanup();
         }
@@ -335,22 +382,18 @@ function syncContinuousPages(zoom) {
     if (zoom === 1 || zoom === 2) {
         const nextZoom = channel.getZoomRatio();
         if (zoom === 2) {
-            // Mid-pinch: scale the strip visually around the focus without re-rasterizing.
-            // Scrolling alone (the old path) moved content while page bitmaps stayed put.
             if (!(continuousPinchBaseZoom > 0)) {
                 continuousPinchBaseZoom = zoomRatio > 0 ? zoomRatio : nextZoom;
+                continuousPinchBaseSizes = pageSlots.map((slot) => ({
+                    width: slot.offsetWidth,
+                    height: slot.offsetHeight
+                }));
             }
-            const base = continuousPinchBaseZoom > 0 ? continuousPinchBaseZoom : nextZoom;
-            const visualScale = nextZoom / base;
-            const focus = continuousFocusCss();
-            const originX = focus.x + globalThis.scrollX - pagesEl.offsetLeft;
-            const originY = focus.y + globalThis.scrollY - pagesEl.offsetTop;
-            pagesEl.style.transformOrigin = `${originX}px ${originY}px`;
-            pagesEl.style.transform = `scale(${visualScale})`;
+            applyContinuousPinchVisual(nextZoom);
             return;
         }
 
-        // End of pinch (or discrete zoom): drop the transient transform and rebuild slot geometry.
+        // End of pinch (or discrete zoom): rebuild real geometry at the final zoom.
         let anchor = null;
         if (continuousPinchBaseZoom > 0) {
             const focus = continuousFocusCss();
@@ -369,7 +412,7 @@ function syncContinuousPages(zoom) {
             }
             anchor = { page: page, frac: frac, focusY: focus.y };
         }
-        clearContinuousPinchTransform();
+        clearContinuousPinchState();
         if (anchor) {
             layoutContinuousSlots(false, anchor);
         } else {
@@ -462,10 +505,14 @@ function ensureContinuousPageRendered(pageNumber) {
             }
             still.task = null;
 
+            // Scale vars must be set before TextLayer lays out spans; the layer must also be
+            // in the document so inherited --total-scale-factor from .page-slot resolves.
+            slot.style.setProperty("--scale-factor", zoom.toString());
             const textLayerDivLocal = document.createElement("div");
             textLayerDivLocal.className = "textLayer";
             textLayerDivLocal.style.width = viewport.width + "px";
             textLayerDivLocal.style.height = viewport.height + "px";
+            slot.replaceChildren(pageCanvas, textLayerDivLocal);
             const textLayer = new TextLayer({
                 textContentSource: page.streamTextContent(),
                 container: textLayerDivLocal,
@@ -483,9 +530,7 @@ function ensureContinuousPageRendered(pageNumber) {
                 }
                 current.task = null;
                 current.textDivs = textLayer.textDivs;
-                slot.replaceChildren(pageCanvas, textLayerDivLocal);
                 slot.classList.remove("is-loading");
-                slot.style.setProperty("--scale-factor", zoom.toString());
                 globalThis.onContinuousTextLayerReady?.(pageNumber, textLayer.textDivs);
             });
         }).catch(function(error) {
