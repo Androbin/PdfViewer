@@ -42,11 +42,14 @@ let userZoomed = false;
 
 let continuousMode = false;
 let pageSlots = [];
-/** @type {Map<number, {zoomRatio: number, orientationDegrees: number, task: {cancel: () => void} | null, generation: number}>} */
+/** @type {Map<number, {zoomRatio: number, orientationDegrees: number, task: {cancel: () => void} | null, generation: number, textDivs?: Element[]}>} */
 const livePages = new Map();
 let continuousLayoutGeneration = 0;
 let continuousSyncScheduled = false;
 let ignoreScrollPageUpdates = false;
+// Zoom ratio at the start of a pinch gesture; 0 when not pinching. Used to CSS-scale
+// #pages during the gesture so continuous mode gets the same live feedback as single-page.
+let continuousPinchBaseZoom = 0;
 
 function maybeRenderNextPage() {
     if (renderPending) {
@@ -152,8 +155,25 @@ function clearContinuousLivePages() {
     livePages.clear();
 }
 
+function clearContinuousPinchTransform() {
+    continuousPinchBaseZoom = 0;
+    if (pagesEl != null) {
+        pagesEl.style.transform = "";
+        pagesEl.style.transformOrigin = "";
+    }
+}
+
+function continuousFocusCss() {
+    const ratio = globalThis.devicePixelRatio || 1;
+    return {
+        x: channel.getZoomFocusX() / ratio,
+        y: channel.getZoomFocusY() / ratio
+    };
+}
+
 function teardownContinuousMode() {
     continuousLayoutGeneration++;
+    clearContinuousPinchTransform();
     clearContinuousLivePages();
     pageSlots = [];
     if (pagesEl != null) {
@@ -162,6 +182,12 @@ function teardownContinuousMode() {
     }
     document.body.classList.remove("continuous-scroll");
 }
+
+// Search (when composed in) paints highlights against these divs. Exposed so find-in-document
+// can resolve text layers for pages that are live in the continuous strip.
+globalThis.getContinuousTextDivs = function (pageNumber) {
+    return livePages.get(pageNumber)?.textDivs ?? null;
+};
 
 function createPageSlot(pageNumber) {
     const slot = document.createElement("div");
@@ -206,7 +232,7 @@ function scheduleContinuousSync(zoom) {
     });
 }
 
-async function layoutContinuousSlots(scrollToPage) {
+async function layoutContinuousSlots(scrollToPage, anchor) {
     if (!continuousMode || pdfDoc === null) {
         return;
     }
@@ -270,6 +296,15 @@ async function layoutContinuousSlots(scrollToPage) {
             scrollTo({ top: Math.max(target.offsetTop - topInset - PAGE_GAP_PX, 0), behavior: "instant" });
         }
         ignoreScrollPageUpdates = false;
+    } else if (anchor) {
+        // Restore the document point that was under the pinch focus after slot heights change.
+        ignoreScrollPageUpdates = true;
+        const slot = pageSlots[anchor.page - 1];
+        if (slot) {
+            const top = slot.offsetTop + slot.offsetHeight * anchor.frac - anchor.focusY;
+            scrollTo({ top: Math.max(top, 0), behavior: "instant" });
+        }
+        ignoreScrollPageUpdates = false;
     }
 
     scheduleContinuousSync(0);
@@ -298,23 +333,49 @@ function syncContinuousPages(zoom) {
     }
 
     if (zoom === 1 || zoom === 2) {
-        const ratio = globalThis.devicePixelRatio;
-        const focusX = zoom === 2
-            ? channel.getZoomFocusX() / ratio
-            : globalThis.innerWidth / 2;
-        const focusY = zoom === 2
-            ? channel.getZoomFocusY() / ratio
-            : globalThis.innerHeight / 2;
-        const scaleFactor = channel.getZoomRatio() / zoomRatio;
-        scrollBy(
-            (focusX + globalThis.scrollX) * (scaleFactor - 1),
-            (focusY + globalThis.scrollY) * (scaleFactor - 1)
-        );
-        zoomRatio = channel.getZoomRatio();
+        const nextZoom = channel.getZoomRatio();
         if (zoom === 2) {
+            // Mid-pinch: scale the strip visually around the focus without re-rasterizing.
+            // Scrolling alone (the old path) moved content while page bitmaps stayed put.
+            if (!(continuousPinchBaseZoom > 0)) {
+                continuousPinchBaseZoom = zoomRatio > 0 ? zoomRatio : nextZoom;
+            }
+            const base = continuousPinchBaseZoom > 0 ? continuousPinchBaseZoom : nextZoom;
+            const visualScale = nextZoom / base;
+            const focus = continuousFocusCss();
+            const originX = focus.x + globalThis.scrollX - pagesEl.offsetLeft;
+            const originY = focus.y + globalThis.scrollY - pagesEl.offsetTop;
+            pagesEl.style.transformOrigin = `${originX}px ${originY}px`;
+            pagesEl.style.transform = `scale(${visualScale})`;
             return;
         }
-        layoutContinuousSlots(false);
+
+        // End of pinch (or discrete zoom): drop the transient transform and rebuild slot geometry.
+        let anchor = null;
+        if (continuousPinchBaseZoom > 0) {
+            const focus = continuousFocusCss();
+            const anchorY = globalThis.scrollY + focus.y;
+            let page = channel.getPage();
+            let frac = 0;
+            for (let i = 0; i < pageSlots.length; i++) {
+                const slot = pageSlots[i];
+                const top = slot.offsetTop;
+                const bottom = top + slot.offsetHeight;
+                if (anchorY >= top && anchorY <= bottom) {
+                    page = i + 1;
+                    frac = slot.offsetHeight > 0 ? (anchorY - top) / slot.offsetHeight : 0;
+                    break;
+                }
+            }
+            anchor = { page: page, frac: frac, focusY: focus.y };
+        }
+        clearContinuousPinchTransform();
+        if (anchor) {
+            layoutContinuousSlots(false, anchor);
+        } else {
+            // Zoom buttons / presets: keep the current page in view.
+            layoutContinuousSlots(true);
+        }
         return;
     }
 
@@ -336,6 +397,10 @@ function ensureContinuousPageRendered(pageNumber) {
     const degrees = channel.getDocumentOrientationDegrees();
     const existing = livePages.get(pageNumber);
     if (existing && existing.zoomRatio === zoom && existing.orientationDegrees === degrees) {
+        // Already live at this zoom: still refresh search highlights if find-in-document is composed in.
+        if (existing.textDivs) {
+            globalThis.onContinuousTextLayerReady?.(pageNumber, existing.textDivs);
+        }
         return;
     }
     if (existing?.task) {
@@ -417,9 +482,11 @@ function ensureContinuousPageRendered(pageNumber) {
                     return;
                 }
                 current.task = null;
+                current.textDivs = textLayer.textDivs;
                 slot.replaceChildren(pageCanvas, textLayerDivLocal);
                 slot.classList.remove("is-loading");
                 slot.style.setProperty("--scale-factor", zoom.toString());
+                globalThis.onContinuousTextLayerReady?.(pageNumber, textLayer.textDivs);
             });
         }).catch(function(error) {
             const current = livePages.get(pageNumber);
