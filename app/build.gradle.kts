@@ -63,8 +63,10 @@ android {
 
     buildTypes {
         getByName("debug") {
-            applicationIdSuffix = ".debug"
-            resValue("string", "app_name", "PDF Viewer d")
+            // Distinct from release and the stock ".debug" build so the agent-test APK can
+            // sit beside a GrapheneOS-installed viewer during device validation.
+            applicationIdSuffix = ".agenttest"
+            resValue("string", "app_name", "PDF Viewer Test")
         }
 
         getByName("release") {
