@@ -79,6 +79,16 @@ canvas {
 }
 
 .pages {
+    /* Same scale vars as #container: continuous text layers live under #pages, not
+       #container (which is display:none in continuous mode). Without --total-scale-factor,
+       pdf.js text spans end up with an invalid font-size and a leftover min-font-size
+       inverse scale, so Custom Highlight ranges paint at ~1px and look invisible. */
+    --scale-factor: 1;
+    --user-unit: 1;
+    --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+    --scale-round-x: 1px;
+    --scale-round-y: 1px;
+
     box-sizing: border-box;
     width: 100%;
     min-height: 100%;
@@ -95,6 +105,12 @@ canvas {
 }
 
 .page-slot {
+    --scale-factor: 1;
+    --user-unit: 1;
+    --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+    --scale-round-x: 1px;
+    --scale-round-y: 1px;
+
     position: relative;
     background-color: #ffffff;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
