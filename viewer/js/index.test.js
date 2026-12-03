@@ -12,10 +12,12 @@ beforeEach(() => {
     for (const name of [
         "onresize", "onRenderPage", "isTextSelected", "getDocumentOutline",
         "abortDocumentOutline", "toggleTextLayerVisibility", "loadDocument",
+        "setContinuousScroll",
     ]) {
         vi.stubGlobal(name, undefined);
     }
 });
+
 
 afterEach(() => {
     vi.unstubAllGlobals();
@@ -41,9 +43,23 @@ describe("text layer alignment on resize", () => {
         };
         const textLayer = { style: {} };
         vi.stubGlobal("document", {
-            body: { clientWidth: 600, clientHeight: 800 },
-            getElementById: (id) => ({ content: canvas, text: textLayer, container: {} })[id],
+            body: {
+                clientWidth: 600,
+                clientHeight: 800,
+                classList: { add() {}, remove() {}, toggle() {} },
+            },
+            getElementById: (id) => ({
+                content: canvas,
+                text: textLayer,
+                container: {},
+                pages: { style: {}, hidden: true, replaceChildren() {} },
+            })[id],
         });
+        vi.stubGlobal("requestAnimationFrame", (cb) => cb());
+        vi.stubGlobal("devicePixelRatio", 1);
+        vi.stubGlobal("addEventListener", vi.fn());
+
+
         vi.stubGlobal("getComputedStyle", () => canvas.style);
 
         await import("./index.js");

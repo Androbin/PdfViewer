@@ -49,3 +49,81 @@ canvas {
 [data-main-rotation="270"] {
     transform: rotate(270deg);
 }
+
+.pages {
+    /* Same scale vars as #container: continuous text layers live under #pages, not
+       #container (which is display:none in continuous mode). Without --total-scale-factor,
+       pdf.js text spans end up with an invalid font-size and a leftover min-font-size
+       inverse scale, so Custom Highlight ranges paint at ~1px and look invisible. */
+    --scale-factor: 1;
+    --user-unit: 1;
+    --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+    --scale-round-x: 1px;
+    --scale-round-y: 1px;
+
+    /* Grow with the widest page so zoomed-in strips are fully scrollable. A fixed
+       width:100% + align-items:center clips the left overflow and makes page edges
+       unreachable when panning. */
+    box-sizing: border-box;
+    width: max-content;
+    min-width: 100%;
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding-left: 0;
+    padding-right: 0;
+}
+
+.pages[hidden] {
+    display: none;
+}
+
+.page-slot {
+    --scale-factor: 1;
+    --user-unit: 1;
+    --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+    --scale-round-x: 1px;
+    --scale-round-y: 1px;
+
+    position: relative;
+    background-color: #ffffff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+    flex: 0 0 auto;
+}
+
+.page-slot > canvas,
+.page-slot > .textLayer {
+    position: absolute;
+    left: 0;
+    top: 0;
+}
+
+.page-slot.is-loading::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 2rem;
+    height: 2rem;
+    border: 0.18rem solid rgba(32, 32, 32, 0.2);
+    border-top-color: rgba(32, 32, 32, 0.75);
+    border-radius: 50%;
+    animation: page-slot-spin 0.75s linear infinite;
+    pointer-events: none;
+}
+
+@keyframes page-slot-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+body.continuous-scroll {
+    overflow: auto;
+}
+
+body.continuous-scroll #container {
+    display: none;
+}

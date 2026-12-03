@@ -13,6 +13,8 @@
     <string name="action_share">Share</string>
     <string name="action_save_as">Save as</string>
     <string name="action_outline">Outline</string>
+    <string name="action_continuous_scroll">Continuous scroll</string>
+    <string name="action_single_page">Single page</string>
     <string name="action_view_document_properties">Properties</string>
     <string name="action_close">Close</string>
 
