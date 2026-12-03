@@ -252,6 +252,25 @@ function clearContinuousLivePages() {
     livePages.clear();
 }
 
+/** Keep an existing bitmap visually sized to its slot while a higher-zoom render runs. */
+function syncSlotMediaToSlotBox(slot) {
+    const width = slot.style.width;
+    const height = slot.style.height;
+    if (!width || !height) {
+        return;
+    }
+    const pageCanvas = slot.querySelector("canvas");
+    if (pageCanvas) {
+        pageCanvas.style.width = width;
+        pageCanvas.style.height = height;
+    }
+    const text = slot.querySelector(".textLayer");
+    if (text) {
+        text.style.width = width;
+        text.style.height = height;
+    }
+}
+
 function clearContinuousPinchState() {
     continuousPinchBaseZoom = 0;
     continuousPinchBaseSizes = null;
@@ -419,12 +438,15 @@ async function layoutContinuousSlots(scrollToPage, anchor) {
         slot.style.width = viewport.width + "px";
         slot.style.height = viewport.height + "px";
         slot.style.setProperty("--scale-factor", zoom.toString());
+        // Preserve any existing bitmap (CSS-scaled) so zoom rebuilds do not blank the page.
+        syncSlotMediaToSlotBox(slot);
         if (pageNumber !== 1) {
             page.cleanup();
         }
     }
 
-    // Drop live renders that no longer match zoom/orientation; visible pages are refilled below.
+    // Drop stale live-page bookkeeping, but keep slot children until the replacement
+    // render swaps in — clearing here caused blank pages + loading spinners on every zoom.
     for (const [pageNumber, live] of [...livePages.entries()]) {
         if (live.zoomRatio !== zoom || live.orientationDegrees !== degrees) {
             if (live.task !== null) {
@@ -432,8 +454,9 @@ async function layoutContinuousSlots(scrollToPage, anchor) {
             }
             livePages.delete(pageNumber);
             const slot = pageSlots[pageNumber - 1];
-            slot.replaceChildren();
-            slot.classList.remove("is-loading");
+            if (slot) {
+                slot.classList.remove("is-loading");
+            }
         }
     }
 
@@ -555,14 +578,22 @@ function ensureContinuousPageRendered(pageNumber) {
 
     const slot = pageSlots[pageNumber - 1];
     const generation = (existing?.generation || 0) + 1;
+    const hadVisibleContent = slot.childElementCount > 0;
     livePages.set(pageNumber, {
         zoomRatio: zoom,
         orientationDegrees: degrees,
         task: null,
         generation
     });
-    slot.classList.add("is-loading");
-    slot.replaceChildren();
+    // Empty slots (first paint / virtualization) keep the spinner. Zoom upgrades keep the
+    // previous bitmap CSS-scaled to the new box until the new canvas swaps in.
+    if (hadVisibleContent) {
+        slot.classList.remove("is-loading");
+        syncSlotMediaToSlotBox(slot);
+    } else {
+        slot.classList.add("is-loading");
+        slot.replaceChildren();
+    }
 
     pdfDoc.getPage(pageNumber).then(function(page) {
         const live = livePages.get(pageNumber);
@@ -615,6 +646,7 @@ function ensureContinuousPageRendered(pageNumber) {
             textLayerDivLocal.className = "textLayer";
             textLayerDivLocal.style.width = viewport.width + "px";
             textLayerDivLocal.style.height = viewport.height + "px";
+            // Swap only once the new bitmap is ready — avoids blank flicker on zoom.
             slot.replaceChildren(pageCanvas, textLayerDivLocal);
             const textLayer = new TextLayer({
                 textContentSource: page.streamTextContent(),
